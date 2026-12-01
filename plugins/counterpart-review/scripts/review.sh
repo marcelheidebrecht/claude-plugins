@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs the counterpart reviewer headless and read-only on the prompt from stdin.
 # Usage: review.sh codex|claude
-#   codex  -> GPT 6.1 Sol / xhigh through Codex's read-only sandbox (the reviewer for Claude Code)
+#   codex  -> GPT 6.2 Sol / xhigh through Codex's read-only sandbox (the reviewer for Claude Code)
 #   claude -> Claude Opus 5.5 / xhigh with Read, Grep and Glob only (the reviewer for Codex)
 # Reads files from the current directory for context. Prints the verdict text and exits:
 #   0 pass, 1 findings, 2 could not run, 3 could not run (usage limit), 4 ran but gave no verdict.
@@ -15,6 +15,7 @@ command -v "$REVIEWER" >/dev/null 2>&1 || { echo "The $REVIEWER CLI is not on PA
 # The reviewer loads the shared AGENTS.md, whose counterpart-review rule would otherwise send it
 # looking for a review of its own review.
 PROMPT="You are the reviewer. Do not request or run another review; give your own verdict.
+Flag only problems that happen in realistic use: ordinary inputs, plausible mistakes, the environments the work actually runs in. Do not chase contrived edge cases (a deliberately hostile caller, exotic shell settings, locales or file names, failing system calls, races no real workflow hits), and never ask for hardening against them: the extra code costs more than such a case risks. Prefer the simpler solution.
 
 $(cat)"
 WORK=$(mktemp -d) || { echo "Reviewer could not allocate a temp directory."; exit 2; }
@@ -27,7 +28,7 @@ rate_limited() { printf '%s' "$1" | grep -Eqi '(session|usage|weekly|rate) limit
 if [ "$REVIEWER" = codex ]; then
   printf '%s' "$SCHEMA" > "$WORK/schema.json"
   printf '%s' "$PROMPT" | perl -e 'alarm shift; exec @ARGV' "$TIMEOUT" \
-    codex exec - --model gpt-6.1-sol -c 'model_reasoning_effort="xhigh"' \
+    codex exec - --model gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' \
     --ignore-user-config -c features.hooks=false --ignore-rules \
     --sandbox read-only -c 'approval_policy="never"' \
     --skip-git-repo-check --ephemeral --json \

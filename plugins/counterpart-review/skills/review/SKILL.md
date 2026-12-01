@@ -1,6 +1,6 @@
 ---
 name: review
-description: Counterpart review on demand. Claude Code asks Codex (GPT 6.1 Sol, xhigh); Codex asks Claude (Opus 5.5, xhigh). Use when the user asks for a review, second opinion, counterpart review or adversarial check of a plan, a design, uncommitted changes, a branch, a diff, a file, or other work. Commits are already reviewed by the commit gate; this is for everything else.
+description: Counterpart review on demand. Claude Code asks Codex (GPT 6.2 Sol, xhigh); Codex asks Claude (Opus 5.5, xhigh). Use when the user asks for a review, second opinion, counterpart review or adversarial check of a plan, a design, uncommitted changes, a branch, a diff, a file, or other work. Commits are already reviewed by the commit gate; this is for everything else.
 ---
 
 # Counterpart review
@@ -22,8 +22,8 @@ current directory, never change them.
      (`git diff`, `git diff main...HEAD`) and name the files: the reviewer can read and
      search files but cannot run git or any other command.
    - The goal and constraints the work must meet, in the user's words where possible.
-   - Close with: "Review adversarially: look for wrong assumptions, logic errors,
-     missed cases, unhandled failures, security issues, and simpler designs that meet
+   - Close with: "Review critically: look for wrong assumptions, logic errors,
+     missed cases that happen in real use, unhandled failures, security issues, and simpler designs that meet
      the same goal. Ignore style. Set ok=true only when nothing must change. Otherwise
      set ok=false with reason as a numbered list of 'location - problem - fix'."
 

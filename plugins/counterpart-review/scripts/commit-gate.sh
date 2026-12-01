@@ -2,9 +2,11 @@
 # PreToolUse gate on Bash. Usage: commit-gate.sh codex|claude (the reviewer; the host is the other one).
 # Acts when the command runs `git commit` (also `rtk git commit` and `git -C <dir> commit`) and checks
 # the repository that commit lands in:
-# 1. gitleaks scans the staged diff for secrets (skipped when gitleaks is missing).
-# 2. The project check (project-check.sh) must be green for that repository.
-# 3. The counterpart reviews the commit headless and read-only (review.sh).
+# 1. The project check (project-check.sh) must be green for that repository.
+# 2. gitleaks scans what the commit may take for secrets, after the check (skipped when gitleaks is
+#    missing; a COMMIT_REVIEW=skip is then refused).
+# 3. The counterpart reviews the commit headless and read-only (review.sh), unless the
+#    command starts with COMMIT_REVIEW=skip and no blocking review is open.
 # Pass -> allowed, the reviewer's summary shown to the person (systemMessage).
 # Findings or a missing verdict -> permissionDecision deny; the findings go to the next review of that repository.
 # Reviewer could not run: in Claude Code (reviewer codex) a usage limit asks and anything else denies
@@ -37,6 +39,15 @@ note_and_allow() {
   exit 0
 }
 
+# COMMIT_REVIEW=skip (where project instructions allow it) skips the review; the project check and
+# the secrets scan still run. It holds only for one plain commit, so nothing unscanned runs around it.
+SKIP=
+if [[ $CMD == COMMIT_REVIEW=skip* ]]; then
+  SKIP_FORM="^COMMIT_REVIEW=skip +(rtk +)?git +commit( +-[aq])*( +-m +'[^']*')+ *$"
+  [[ $CMD =~ $SKIP_FORM ]] || deny "COMMIT_REVIEW=skip holds only for one plain commit: stage in an earlier command, then run exactly \`COMMIT_REVIEW=skip git commit -m '<message>'\` (optionally -a, -q; single quotes; nothing chained). Or commit without the skip."
+  SKIP=1
+fi
+
 # git, then options (each with at most one argument), then commit.
 [[ $CMD =~ (^|[^[:alnum:]_-])git([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+commit([[:space:]]|$) ]] || exit 0
 HIT=${BASH_REMATCH[0]}
@@ -52,7 +63,11 @@ ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$ROOT" || exit 0
 H="$(cd "$(dirname "$0")" && pwd)"
 
-# 1. secrets
+# 1. project check, in this repository only; first, so the scan sees anything it changes. A failure is
+# reported after the scan, so its output cannot show an unscanned secret.
+CHECK=$("$H/project-check.sh"); CHECK_RC=$?
+
+# 2. secrets
 if command -v gitleaks >/dev/null 2>&1; then
   # Staged changes, then unstaged tracked ones, which -a or paths also commit.
   for STAGE in --staged ""; do
@@ -60,10 +75,17 @@ if command -v gitleaks >/dev/null 2>&1; then
       || deny "Secrets in the changes this commit may take (gitleaks). Remove them, then commit:
 $(printf '%s' "$OUT" | tail -n 30)"
   done
+elif [ -n "$SKIP" ]; then
+  deny "COMMIT_REVIEW=skip needs gitleaks, which is not installed here: without it and without the review nothing checks this commit for secrets. Install gitleaks or commit without the skip."
 fi
+[ $CHECK_RC -eq 0 ] || deny "$CHECK"
 
-# 2. project check, in this repository only
-OUT=$("$H/project-check.sh") || deny "$OUT"
+FINDINGS="$(git rev-parse --git-dir)/counterpart-review-findings"
+OPEN=$(find "$FINDINGS" -mmin -360 2>/dev/null)
+if [ -n "$SKIP" ]; then
+  [ -n "$OPEN" ] && deny "COMMIT_REVIEW=skip is refused: a review blocked a commit here in the last six hours. Fix its findings and commit without the skip."
+  note_and_allow "Commit review skipped (COMMIT_REVIEW=skip); secrets scan and project check passed."
+fi
 
 # 3. review. Which changes the commit takes (-a, paths, a `git add` before it) is left to the
 # reviewer: it gets the command, the file lists, the staged diff, the unstaged tracked diff and the
@@ -96,18 +118,17 @@ MAX=150000
 
 # The findings of the last review that blocked a commit here, so the next review checks those fixes rather than
 # starting over (a fresh reviewer tends to raise new points each round). Kept six hours; a pass clears them.
-FINDINGS="$(git rev-parse --git-dir)/counterpart-review-findings"
 EARLIER=""
-if [ -n "$(find "$FINDINGS" -mmin -360 2>/dev/null)" ]; then
+if [ -n "$OPEN" ]; then
   EARLIER="
 
-An earlier review of this work blocked a commit with the findings below. Check first whether each is fixed now. Raise anything else only when it is a real defect in these changes, not a matter of taste.
+An earlier review of this work blocked a commit with the findings below. Check first whether each is fixed now; one that is a contrived edge case counts as settled, and so does a variant of a fixed finding (the same problem in a rarer setting). Raise anything else only when it is a real defect in these changes that happens in realistic use, not a matter of taste.
 <earlier-findings>
 $(cat "$FINDINGS")
 </earlier-findings>"
 fi
 
-PROMPT="You are a strict pre-commit reviewer. Below is a git commit command and the changes it may commit in $ROOT; judge only the changes this command commits. Read files in the repository for context when needed. Look for: logic errors, race conditions, unhandled error paths or swallowed exceptions, secrets or credentials, a bugfix or non-trivial logic change (a branch, loop, parser, money or security path) with no matching test change - a trivial helper, one-liner, or pure type/doc change needs no test and missing coverage alone is never grounds to fail a commit, and changed signatures whose other call sites were not updated (grep for callers). Ignore style and formatting. Docs-only or comment-only diffs pass. Set ok=true when the commit is safe. Set ok=false with reason as a numbered list of 'file:line - problem - fix' when it must not go in. Strict on correctness, lenient on taste.$EARLIER
+PROMPT="You are a pre-commit reviewer. Below is a git commit command and the changes it may commit in $ROOT; judge only the changes this command commits. Read files in the repository for context when needed. Look for: logic errors, race conditions, unhandled error paths or swallowed exceptions, secrets or credentials, a bugfix or non-trivial logic change (a branch, loop, parser, money or security path) with no matching test change - a trivial helper, one-liner, or pure type/doc change needs no test and missing coverage alone is never grounds to fail a commit, and changed signatures whose other call sites were not updated (grep for callers). Ignore style and formatting. Docs-only or comment-only diffs pass. Set ok=true when the commit is safe. Set ok=false with reason as a numbered list of 'file:line - problem - fix' when it must not go in. Strict on correctness in realistic use, lenient on taste and contrived edge cases.$EARLIER
 
 $DIFF"
 

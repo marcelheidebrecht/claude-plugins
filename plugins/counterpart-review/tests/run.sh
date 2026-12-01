@@ -51,10 +51,19 @@ fi
 FAKE
 chmod +x "$T/bin/fake"
 ln -s fake "$T/bin/codex" && ln -s fake "$T/bin/claude"
-# FAKE_SCAN fails the staged scan, FAKE_SCAN_UNSTAGED the unstaged one.
-printf '#!/bin/sh\necho "leak: fake finding"\ncase " $* " in *" --staged "*) exit "${FAKE_SCAN:-0}";; *) exit "${FAKE_SCAN_UNSTAGED:-0}";; esac\n' \
+# FAKE_SCAN fails the staged scan, FAKE_SCAN_UNSTAGED the unstaged one, FAKE_SCAN_IF_LEAK any scan once x.txt holds LEAK.
+printf '#!/bin/sh\necho "leak: fake finding"\n[ -n "$FAKE_SCAN_IF_LEAK" ] && grep -q LEAK x.txt 2>/dev/null && exit 1\ncase " $* " in *" --staged "*) exit "${FAKE_SCAN:-0}";; *) exit "${FAKE_SCAN_UNSTAGED:-0}";; esac\n' \
   > "$T/bin/gitleaks" && chmod +x "$T/bin/gitleaks"
 export PATH="$T/bin:$PATH" FAKE_LOG="$T/calls" ANTHROPIC_API_KEY=test-only CLAUDE_CODE_EFFORT_LEVEL=low
+# Every tool on PATH but gitleaks, for the skip-without-gitleaks test.
+mkdir -p "$T/nogl"
+IFS=: read -ra dirs <<<"$PATH"
+for p in "${dirs[@]}"; do
+  for f in "$p"/*; do
+    n=${f##*/}
+    [ "$n" = gitleaks ] || [ -e "$T/nogl/$n" ] || [ -d "$f" ] || [ ! -x "$f" ] || ln -s "$f" "$T/nogl/$n"
+  done
+done
 calls() { [ -f "$FAKE_LOG" ] && wc -l < "$FAKE_LOG" | tr -d ' ' || echo 0; }
 arg_after() { grep -A1 -Fx -- "$1" "$FAKE_LOG.args" | tail -n 1; }
 
@@ -91,7 +100,7 @@ done
 
 # Claude Code host (reviewer codex): fail closed, ask on a usage limit.
 gate codex 'git commit -m x' >/dev/null
-expect "codex: model" 'gpt-6.1-sol' "$(arg_after --model)"
+expect "codex: model" 'gpt-6.2-sol' "$(arg_after --model)"
 grep -Fxq 'model_reasoning_effort="xhigh"' "$FAKE_LOG.args" && ok || bad "codex: effort must be xhigh"
 grep -Fxq 'features.hooks=false' "$FAKE_LOG.args" && grep -Fxq -- '--ignore-user-config' "$FAKE_LOG.args" \
   && ok || bad "codex: reviewer must run without user config and hooks"
@@ -127,7 +136,36 @@ grep -q '<earlier-findings>' "$FAKE_LOG.prompt" && grep -q 'fake finding' "$FAKE
 gate codex 'git commit -m x' >/dev/null
 grep -q '<earlier-findings>' "$FAKE_LOG.prompt" && bad "a pass must clear the earlier findings" || ok
 expect "findings tell the agent to escalate a wrong one" 'tell the user why' "$(FAKE_MODE=block gate codex 'git commit -m x')"
+# COMMIT_REVIEW=skip is refused while those findings are open; after a pass it skips the review only.
+expect "skip refused while findings are open" 'refused' "$(gate codex "COMMIT_REVIEW=skip git commit -m 'x'")"
 gate codex 'git commit -m x' >/dev/null
+for r in codex claude; do
+  n=$(calls)
+  for c in "COMMIT_REVIEW=skip git commit -m 'x'" "COMMIT_REVIEW=skip rtk git commit -a -m 'x'" "COMMIT_REVIEW=skip git commit -q -m 'x'" \
+    $'COMMIT_REVIEW=skip git commit -m \'feat: x\n\nbody; with `code` and $(not run)\''; do
+    out=$(gate $r "$c")
+    expect "$r: skip allows ($c)" "" "$(printf '%s' "$out" | decision)"
+    expect "$r: skip says so ($c)" 'review skipped' "$out"
+  done
+  [ "$(calls)" = "$n" ] && ok || bad "$r: skip must not run the review"
+  expect "$r: skip in a message ignored" 'reviewed the commit' "$(gate $r 'git commit -m "COMMIT_REVIEW=skip x"')"
+  # A skip not at the start of the command is reviewed.
+  for c in "git add x.txt && COMMIT_REVIEW=skip git commit -m 'x'" "export COMMIT_REVIEW=skip && git commit -m 'x'" \
+    'echo "a COMMIT_REVIEW=skip git commit"; git commit -m x' $'# COMMIT_REVIEW=skip git commit\ngit commit -m x'; do
+    expect "$r: skip not at the start reviews ($c)" 'reviewed the commit' "$(gate $r "$c")"
+  done
+  # A skip at the start holds only for one plain commit; anything else is denied.
+  for c in 'COMMIT_REVIEW=skip git commit -m x' 'COMMIT_REVIEW=skip git commit -m "x"' "COMMIT_REVIEW=skip git add x.txt && git commit -m 'x'" \
+    'COMMIT_REVIEW=skip; git commit -m x' $'COMMIT_REVIEW=skip\ngit commit -m \'x\'' "COMMIT_REVIEW=skip git commit -m \"\$(git add y)x\"" \
+    "COMMIT_REVIEW=skip git -C . commit -m 'x'" 'COMMIT_REVIEW=skip echo hi' "COMMIT_REVIEW=skip git commit -m 'x' && git commit -m 'y'" "COMMIT_REVIEW=skip git commit --interactive -m 'x'" "COMMIT_REVIEW=skip git commit -m 'x' \`git add y\`" "COMMIT_REVIEW=skip git commit -m'' -m '--amend'"; do
+    out=$(gate $r "$c")
+    expect "$r: skip not plain denied ($c)" 'deny' "$(printf '%s' "$out" | decision)"
+    expect "$r: skip not plain names the form ($c)" 'one plain commit' "$out"
+  done
+  expect "$r: skip still scans for secrets" 'gitleaks' "$(FAKE_SCAN=1 gate $r "COMMIT_REVIEW=skip git commit -m 'x'")"
+  # Without gitleaks nothing checks a skipped commit for secrets: refused.
+  expect "$r: skip refused without gitleaks" 'needs gitleaks' "$(HOME=$T PATH=$T/nogl gate $r "COMMIT_REVIEW=skip git commit -m 'x'")"
+done
 
 # The prompt carries the command and the unstaged diff that -a also commits.
 echo UNSTAGED_MARK > x.txt
@@ -141,9 +179,18 @@ mkdir -p .claude && printf '#!/bin/sh\necho repo-red; exit 3\n' > .claude/check.
 n=$(calls)
 expect "red check denied" 'repo-red' "$(gate codex 'git commit -m x')"
 [ "$(calls)" = "$n" ] && ok || bad "review must not run when the project check fails"
+out=$(FAKE_SCAN=1 gate codex 'git commit -m x')
+[[ $out == *gitleaks* && $out != *repo-red* ]] && ok || bad "a leak must deny before the red check's output shows: $out"
+expect "skip still runs the project check" 'repo-red' "$(gate codex "COMMIT_REVIEW=skip git commit -m 'x'")"
 printf '#!/bin/sh\necho ran >> %s; exit 0\n' "$T/runs" > .claude/check.sh
 gate codex 'git commit -m x' >/dev/null; gate codex 'git commit -m x' >/dev/null
 [ "$(wc -l < "$T/runs" | tr -d ' ')" = "1" ] && ok || bad "unchanged green tree must not rerun the check"
+
+# The secrets scan runs after the project check and sees what it changed.
+newrepo "$T/lc" && echo a > "$T/lc/x.txt" && git -C "$T/lc" add x.txt && mkdir -p "$T/lc/.claude" \
+  && printf '#!/bin/sh\necho LEAK >> x.txt\n' > "$T/lc/.claude/check.sh" && chmod +x "$T/lc/.claude/check.sh"
+expect "the scan sees what the project check changed" 'gitleaks' \
+  "$(jq -n --arg c "$T/lc" --arg k "COMMIT_REVIEW=skip git commit -a -m 'x'" '{cwd:$c,tool_input:{command:$k}}' | FAKE_SCAN_IF_LEAK=1 "$S/commit-gate.sh" codex)"
 
 # The gate checks the repository it commits to, not the session's project dir.
 newrepo "$T/wt"
